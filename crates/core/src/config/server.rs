@@ -1,6 +1,7 @@
 //! The `server` configuration section.
 
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 
 use super::{Env, Section};
 use crate::time::ExactDuration;
@@ -21,6 +22,17 @@ pub struct Server {
     /// value of `PORT`.
     #[env(with = port_from_env, default = 8000)]
     pub port: u16,
+    /// A Unix domain socket to listen on instead of `host` and `port`, read from
+    /// `SERVER_SOCKET`, such as `/run/example-app/server.sock`. A web server on the same machine,
+    /// such as nginx, forwards requests to it. Unix-like systems only.
+    #[env("SERVER_SOCKET")]
+    pub socket: Option<PathBuf>,
+    /// The permissions of the Unix domain socket, in octal, read from `SERVER_SOCKET_MODE`, such
+    /// as `660` to let the socket's group connect. A web server running as another user needs
+    /// permission to write to the socket. Unset, the socket's permissions follow the process's
+    /// umask.
+    #[env("SERVER_SOCKET_MODE")]
+    pub socket_mode: Option<SocketMode>,
     /// How long requests in progress may take to finish after the server receives a signal to
     /// stop. Keep it under your platform's own limit, such as Kubernetes' 30-second grace period.
     #[env("SERVER_SHUTDOWN_TIMEOUT", seconds, default = 20)]
@@ -40,6 +52,31 @@ pub struct Server {
     /// with more fields fails with a `413` response.
     #[env("SERVER_MAX_INPUT_VARS", default = 1000)]
     pub max_input_vars: usize,
+}
+
+/// Permission bits for a Unix domain socket, written in octal, such as `660` or `0o660`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketMode(u32);
+
+impl SocketMode {
+    /// The permission bits, such as `0o660`.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::str::FromStr for SocketMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let digits = text.trim().trim_start_matches("0o");
+        u32::from_str_radix(digits, 8)
+            .ok()
+            .filter(|bits| *bits <= 0o777)
+            .map(Self)
+            .ok_or_else(|| "expected octal permissions such as `660`".to_owned())
+    }
 }
 
 fn host_from_env(env: &Env) -> Option<String> {
@@ -107,6 +144,40 @@ mod tests {
 
         assert_eq!((server.host.as_str(), server.port), (host, port));
         assert!(env.validate().is_ok());
+    }
+
+    #[rstest]
+    #[case::unset(&[], None)]
+    #[case::set(&[("SERVER_SOCKET", "/run/app/server.sock")], Some("/run/app/server.sock"))]
+    #[case::set_on_cloud(&[("LARAVEL_CLOUD", "1"), ("SERVER_SOCKET", "/tmp/app.sock")], Some("/tmp/app.sock"))]
+    fn the_socket_is_read_from_the_environment(#[case] vars: &[(&str, &str)], #[case] socket: Option<&str>) {
+        let (server, env) = server(vars);
+
+        assert_eq!(server.socket, socket.map(PathBuf::from));
+        assert!(env.validate().is_ok());
+    }
+
+    #[rstest]
+    #[case("660", 0o660)]
+    #[case("0660", 0o660)]
+    #[case("0o666", 0o666)]
+    #[case("777", 0o777)]
+    fn socket_modes_are_read_in_octal(#[case] text: &str, #[case] bits: u32) {
+        let (server, env) = server(&[("SERVER_SOCKET_MODE", text)]);
+
+        assert_eq!(server.socket_mode.map(SocketMode::bits), Some(bits));
+        assert!(env.validate().is_ok());
+    }
+
+    #[rstest]
+    #[case("rw-rw----")]
+    #[case("1777")]
+    #[case("680")]
+    fn invalid_socket_modes_are_reported(#[case] text: &str) {
+        let (server, env) = server(&[("SERVER_SOCKET_MODE", text)]);
+
+        assert_eq!(server.socket_mode, None);
+        assert!(env.validate().is_err());
     }
 
     #[test]
