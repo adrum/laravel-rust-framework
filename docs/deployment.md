@@ -9,6 +9,7 @@
     - [Behind a load balancer](#behind-a-load-balancer)
     - [Health checks](#health-checks)
     - [Limiting connections](#limiting-connections)
+    - [Listening on a Unix socket](#listening-on-a-unix-socket)
 - [Running migrations](#running-migrations)
 - [Queue workers and the scheduler](#queue-workers-and-the-scheduler)
 - [Deploying to Laravel Cloud](#deploying-to-laravel-cloud)
@@ -121,6 +122,46 @@ SERVER_MAX_CONNECTIONS=2048
 ```
 
 Lower the limit on memory-constrained servers, such as a 512 MB container, or raise it if your application holds thousands of long-lived connections open at once. You may also set `SERVER_MAX_CONNECTIONS=0` to disable the limit.
+
+<a name="listening-on-a-unix-socket"></a>
+### Listening on a Unix socket
+
+When a web server such as nginx runs on the same machine and forwards requests to your application, the server may listen on a Unix domain socket instead of a TCP port. A socket skips the TCP stack, and only processes that can open the socket's file can reach it, so no port is left open for anything else on the machine. Set `SERVER_SOCKET` to the socket's path:
+
+```ini
+SERVER_SOCKET=/run/example-app/server.sock
+SERVER_SOCKET_MODE=660
+```
+
+You may also pass the path to the `serve` command with `--socket`. A `--host` or `--port` given on the command line serves on TCP instead, even when `SERVER_SOCKET` is set.
+
+The web server needs permission to write to the socket. By default, the socket's permissions follow your process's umask. `SERVER_SOCKET_MODE` sets them instead, in octal, so `660` lets the socket's owner and group connect. Run your application under a group the web server belongs to, such as `www-data`.
+
+The directory holding the socket must exist and be writable by your application. Laravel doesn't create it. Under systemd, `RuntimeDirectory=example-app` creates `/run/example-app` each time the service starts. Socket paths are limited to about 100 characters, so keep the path short.
+
+When the server starts, it replaces a socket left behind by a server that stopped without removing it, such as after a crash. It refuses to start if another server is still listening on the socket, or if a file that isn't a socket is at the path. When the server stops, it removes its socket, unless a newer server has already replaced it.
+
+Point the web server at the socket:
+
+```nginx
+location / {
+    proxy_pass http://unix:/run/example-app/server.sock;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Requests that arrive over the socket see their peer as `127.0.0.1`, as they would if nginx forwarded them to `127.0.0.1:8000`. To believe the client address and scheme that nginx forwards, [trust](#behind-a-load-balancer) `127.0.0.1`:
+
+```rust
+// src/app.rs
+.with_middleware(|middleware, _| {
+    middleware.trust_proxies(["127.0.0.1"]);
+})
+```
+
+Unix sockets are available on Linux and macOS, but not on Windows. [Reverb](websockets.md) still listens on its own TCP port, and on [Laravel Cloud](#deploying-to-laravel-cloud), leave `SERVER_SOCKET` unset so Cloud can reach your application.
 
 <a name="running-migrations"></a>
 ## Running migrations
