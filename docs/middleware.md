@@ -313,6 +313,8 @@ If you don't know your load balancer's address, you may trust whichever proxy ca
 
 On [Laravel Cloud](https://laravel.com/cloud), you don't need to configure anything. Unless you list proxies yourself, Laravel trusts the proxy that calls your application there, as `"*"` does.
 
+When your application [listens on a Unix socket](deployment.md#listening-on-a-unix-socket), requests arrive from `127.0.0.1`, so trust `127.0.0.1` to believe the web server in front of it.
+
 > [!WARNING]
 > If requests pass through more than one proxy, such as a CDN in front of your load balancer, `"*"` reports the address of the proxy before the last one. List the networks of every proxy instead, so Laravel skips them all and finds the client.
 
