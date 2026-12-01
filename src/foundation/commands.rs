@@ -46,6 +46,25 @@ struct Serve {
     /// The port to listen on, instead of the server configuration's.
     #[arg(long, value_name = "PORT")]
     port: Option<u16>,
+    /// The Unix domain socket to listen on, instead of a host and port.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["host", "port"])]
+    socket: Option<std::path::PathBuf>,
+}
+
+impl Serve {
+    /// The socket to listen on: the one given on the command line, or else the configured one,
+    /// unless a host or port given on the command line chooses TCP.
+    fn socket(&self, server: &crate::config::server::Server) -> Option<std::path::PathBuf> {
+        if self.socket.is_some() {
+            return self.socket.clone();
+        }
+
+        if self.host.is_some() || self.port.is_some() {
+            return None;
+        }
+
+        server.socket.clone()
+    }
 }
 
 #[crate::console::command(long_running)]
@@ -56,16 +75,45 @@ impl Serve {
             return Ok(1);
         }
 
+        use crate::ErrorContext as _;
+
+        if let Some(socket) = self.socket(&app.config().server) {
+            serve_unix(app, &socket, console)
+                .await
+                .with_context(|| format!("failed to serve on `{}`", socket.display()))?;
+            return Ok(0);
+        }
+
         let host = self.host.unwrap_or_else(|| app.config().server.host.clone());
         let port = self.port.unwrap_or_else(|| app.config().server.port);
 
         app.clone()
-            .serve_with_output((host.as_str(), port), console)
+            .serve_with_output(tokio::net::TcpListener::bind((host.as_str(), port)), console)
             .await
             .with_context(|| format!("failed to serve on `{host}:{port}`"))?;
 
         Ok(0)
     }
+}
+
+#[cfg(unix)]
+async fn serve_unix(app: &Application, socket: &Path, console: &mut Console) -> std::io::Result<()> {
+    let socket = socket.to_owned();
+    let mode = app.config().server.socket_mode;
+    app.clone()
+        .serve_with_output(
+            async move { super::connections::UnixSocket::bind(socket, mode) },
+            console,
+        )
+        .await
+}
+
+#[cfg(not(unix))]
+async fn serve_unix(_app: &Application, _socket: &Path, _console: &mut Console) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix domain sockets are only supported on Unix-like systems",
+    ))
 }
 
 /// List registered routes.
@@ -343,6 +391,40 @@ fn handler_suffix(handler: &str, depth: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::configured(&[], Some("/run/app.sock"), Some("/run/app.sock"))]
+    #[case::unconfigured(&[], None, None)]
+    #[case::flag_over_configured(&["--socket", "/tmp/cli.sock"], Some("/run/app.sock"), Some("/tmp/cli.sock"))]
+    #[case::flag_without_config(&["--socket", "/tmp/cli.sock"], None, Some("/tmp/cli.sock"))]
+    #[case::host_chooses_tcp(&["--host", "0.0.0.0"], Some("/run/app.sock"), None)]
+    #[case::port_chooses_tcp(&["--port", "9000"], Some("/run/app.sock"), None)]
+    fn serve_listens_on_the_socket_unless_a_host_or_port_is_given(
+        #[case] arguments: &[&str],
+        #[case] configured: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        use clap::Parser as _;
+
+        let serve = Serve::try_parse_from(std::iter::once("serve").chain(arguments.iter().copied())).unwrap();
+        let mut server = crate::config::server::Server::from_env(&crate::config::Env::default());
+        server.socket = configured.map(std::path::PathBuf::from);
+
+        assert_eq!(serve.socket(&server), expected.map(std::path::PathBuf::from));
+    }
+
+    #[rstest::rstest]
+    #[case(&["--socket", "/tmp/app.sock", "--host", "0.0.0.0"])]
+    #[case(&["--socket", "/tmp/app.sock", "--port", "9000"])]
+    fn serve_refuses_a_socket_with_a_host_or_port(#[case] arguments: &[&str]) {
+        use clap::Parser as _;
+
+        let error = Serve::try_parse_from(std::iter::once("serve").chain(arguments.iter().copied()))
+            .err()
+            .unwrap();
+
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 
     #[test]
     fn keys_are_set_where_theyre_assigned() {

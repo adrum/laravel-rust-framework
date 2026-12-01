@@ -6,7 +6,9 @@ use std::sync::Arc;
 use axum::serve::ListenerExt as _;
 use futures_util::{FutureExt, future::FusedFuture};
 
-use super::connections::LimitedListener;
+#[cfg(unix)]
+use super::connections::UnixSocket;
+use super::connections::{LimitedListener, Transport};
 use super::{Application, LoggingError, shutdown_signal, telemetry};
 use crate::config::dotenv;
 use crate::console::markup::clean;
@@ -182,16 +184,42 @@ impl Application {
     /// server answers requests that are still running with a `503`, even if the runtime keeps
     /// running other work.
     ///
+    /// To listen on a Unix domain socket instead of a TCP address, use
+    /// [`serve_unix`](Self::serve_unix).
+    ///
     /// # Errors
     ///
     /// Returns an error when the application fails to boot, or when the server can't bind its address.
     pub async fn serve(self, address: impl tokio::net::ToSocketAddrs) -> std::io::Result<()> {
-        self.serve_with_output(address, &mut Console::terminal()).await
+        self.serve_with_output(tokio::net::TcpListener::bind(address), &mut Console::terminal())
+            .await
     }
 
-    pub(super) async fn serve_with_output(
+    /// Boot the application, then serve it on the Unix domain socket at `path` until Ctrl+C or
+    /// `SIGTERM` tells it to stop, as [`serve`](Self::serve) does on a TCP address.
+    ///
+    /// A web server such as nginx on the same machine forwards requests to the socket. A socket
+    /// left behind by a server that stopped is replaced, and the server removes its socket when it
+    /// stops. The `server` section's `socket_mode` sets the socket's permissions. Requests see their peer as `127.0.0.1`, since only processes on the same machine can
+    /// connect, so [trusting](crate::http::MiddlewareConfig::trust_proxies) `127.0.0.1` trusts the
+    /// web server's forwarded headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the application fails to boot, when another server is already
+    /// listening on the socket, when something other than a socket is at `path`, or when the
+    /// server can't create the socket.
+    #[cfg(unix)]
+    pub async fn serve_unix(self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let path = path.as_ref().to_owned();
+        let mode = self.config().server.socket_mode;
+        self.serve_with_output(async move { UnixSocket::bind(path, mode) }, &mut Console::terminal())
+            .await
+    }
+
+    pub(super) async fn serve_with_output<L: Transport>(
         self,
-        address: impl tokio::net::ToSocketAddrs,
+        listener: impl Future<Output = std::io::Result<L>>,
         console: &mut Console,
     ) -> std::io::Result<()> {
         let shared = Arc::clone(&self.shared);
@@ -199,21 +227,20 @@ impl Application {
             self.check_auth_pages().map_err(std::io::Error::other)?;
             self.boot().await.map_err(std::io::Error::other)?;
 
-            let listener = tokio::net::TcpListener::bind(address).await?;
-            self.serve_on(listener, console, shutdown_signal()).await
+            self.serve_on(listener.await?, console, shutdown_signal()).await
         }
         .await;
         finish(&shared, shutdown_signal()).await;
         result
     }
 
-    async fn serve_on(
+    async fn serve_on<L: Transport>(
         self,
-        listener: tokio::net::TcpListener,
+        listener: L,
         console: &mut Console,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let address = listener.local_addr()?;
+        let location = listener.location()?;
         let grace = self.config().server.shutdown_timeout;
         let max_connections = self.config().server.max_connections;
         let shared = Arc::clone(&self.shared);
@@ -222,7 +249,7 @@ impl Application {
             crate::foundation::Host::Server,
         );
 
-        console.info(format!("Server running at `http://{address}`. Press Ctrl+C to stop."));
+        console.info(format!("Server running at `{location}`. Press Ctrl+C to stop."));
 
         let (stopping, stopped) = tokio::sync::oneshot::channel();
         // axum gives any `TapIo` listener `ConnectInfo<SocketAddr>`, which our own listener can't implement...
@@ -981,6 +1008,71 @@ mod tests {
             drop(second);
             stop.send(()).unwrap();
             stopped(server).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_server_answers_on_a_unix_socket_and_removes_it_when_it_stops() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn client_ip(path: &std::path::Path, forwarded_for: &str) -> String {
+            let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+            let request = format!(
+                "GET /api/ip HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {forwarded_for}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            response.rsplit("\r\n\r\n").next().unwrap().to_owned()
+        }
+
+        for (trusted, expected) in [(None, "127.0.0.1"), (Some("127.0.0.1"), "203.0.113.7")] {
+            let path = std::path::PathBuf::from(format!("/tmp/laravel-{}.sock", crate::str::uuid7()));
+            let app = Application::configure()
+                .replace_env(crate::config::Env::default())
+                .with_middleware(move |middleware, _| {
+                    if let Some(proxy) = trusted {
+                        middleware.trust_proxies([proxy]);
+                    }
+                })
+                .with_routing(|routing, _| {
+                    routing.api(|route| {
+                        route.get("/ip", |request: crate::http::Request| async move {
+                            request.ip().to_string()
+                        });
+                    });
+                })
+                .create();
+            let listener = UnixSocket::bind(&path, None).unwrap();
+            let mut console = Console::captured();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let result = app
+                    .serve_on(listener, &mut console, async {
+                        let _ = stopped.await;
+                    })
+                    .await;
+                {
+                    let (stdout, stderr) = console.into_output();
+                    (result, stdout + &stderr)
+                }
+            });
+
+            assert_eq!(client_ip(&path, "203.0.113.7").await, expected, "trusted: {trusted:?}");
+
+            stop.send(()).unwrap();
+            let (result, output) = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("shutdown is bounded")
+                .unwrap();
+            result.unwrap();
+            assert!(output.contains(&format!("unix:{}", path.display())), "{output}");
+            assert!(!path.exists(), "the server removes its socket");
         }
     }
 
