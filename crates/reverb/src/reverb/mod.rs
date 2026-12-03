@@ -13,6 +13,8 @@ mod connection;
 mod frame;
 mod message;
 mod shards;
+#[cfg(unix)]
+mod socket;
 #[cfg(test)]
 mod tests;
 mod tls;
@@ -34,6 +36,9 @@ pub use self::commands::register;
 use self::connection::Writers;
 use self::frame::PusherError;
 use crate::config::reverb::Reverb;
+
+/// Why a Unix domain socket can't be served over TLS.
+const TLS_ON_SOCKET: &str = "Reverb can't serve TLS on a Unix socket; unset `REVERB_SERVER_TLS_CERT` and let the web server in front of Reverb handle TLS";
 
 /// How long connections may take to close once the server stops.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,10 +73,30 @@ impl Shared {
     }
 }
 
+/// Where the server accepts connections.
+enum Listening {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(socket::UnixSocket),
+}
+
+impl From<TcpListener> for Listening {
+    fn from(listener: TcpListener) -> Self {
+        Self::Tcp(listener)
+    }
+}
+
+#[cfg(unix)]
+impl From<socket::UnixSocket> for Listening {
+    fn from(socket: socket::UnixSocket) -> Self {
+        Self::Unix(socket)
+    }
+}
+
 /// Serves `settings`' applications on `listener`, over TLS when `tls` is set, until `stop`
 /// completes, then closes every connection.
 async fn serve(
-    listener: TcpListener,
+    listener: impl Into<Listening>,
     settings: &Reverb,
     tls: Option<Arc<rustls::ServerConfig>>,
     log: Log,
@@ -93,17 +118,25 @@ async fn serve(
         closing.shutdown.send_replace(true);
     };
 
-    match tls {
-        None => {
+    match (listener.into(), tls) {
+        (Listening::Tcp(listener), None) => {
             // Send each message as soon as it's written, rather than wait to fill a packet...
             let listener = listener.tap_io(|stream| {
                 let _ = stream.set_nodelay(true);
             });
             axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
         }
-        Some(config) => {
+        (Listening::Tcp(listener), Some(config)) => {
             let listener = tls::TlsListener::new(listener, config)?;
             axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
+        }
+        #[cfg(unix)]
+        (Listening::Unix(socket), None) => {
+            axum::serve(socket, router).with_graceful_shutdown(stopped).await?;
+        }
+        #[cfg(unix)]
+        (Listening::Unix(_), Some(_)) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, TLS_ON_SOCKET));
         }
     }
 

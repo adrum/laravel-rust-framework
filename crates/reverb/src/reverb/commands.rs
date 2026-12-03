@@ -1,6 +1,7 @@
 use crate::console::ConsoleInternals as _;
 
-use super::{Log, serve};
+use super::{Listening, Log, TLS_ON_SOCKET, serve};
+use crate::config::reverb::Reverb;
 use crate::console::{Commands, Console, clap, trap_stop};
 
 pub fn register(commands: &mut Commands) {
@@ -17,12 +18,50 @@ struct Start {
     /// The port to listen on, instead of the Reverb configuration's.
     #[arg(long, value_name = "PORT")]
     port: Option<u16>,
+    /// The Unix domain socket to listen on, instead of a host and port.
+    #[arg(long, value_name = "SOCKET", conflicts_with_all = ["host", "port"])]
+    socket: Option<std::path::PathBuf>,
     /// A path to prefix every route with, instead of the Reverb configuration's.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
     /// Show each connection, subscription, and message.
     #[arg(long)]
     debug: bool,
+}
+
+impl Start {
+    /// Apply the command line's options over the configuration's. A host or port given on the
+    /// command line listens on TCP, even when the configuration names a socket.
+    fn configure(&self, settings: &mut Reverb) {
+        if let Some(host) = &self.host {
+            settings.host.clone_from(host);
+        }
+        if let Some(port) = self.port {
+            settings.port = port;
+        }
+        if let Some(path) = &self.path {
+            settings.path.clone_from(path);
+        }
+
+        if self.socket.is_some() {
+            settings.socket.clone_from(&self.socket);
+        } else if self.host.is_some() || self.port.is_some() {
+            settings.socket = None;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bind_socket(socket: &std::path::Path, settings: &Reverb) -> std::io::Result<Listening> {
+    super::socket::UnixSocket::bind(socket, settings.socket_mode).map(Listening::from)
+}
+
+#[cfg(not(unix))]
+fn bind_socket(_socket: &std::path::Path, _settings: &Reverb) -> std::io::Result<Listening> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix domain sockets are only supported on Unix-like systems",
+    ))
 }
 
 #[crate::console::command(long_running)]
@@ -36,9 +75,7 @@ impl Start {
         }
 
         let mut settings = crate::config().reverb.clone();
-        settings.host = self.host.unwrap_or(settings.host);
-        settings.port = self.port.unwrap_or(settings.port);
-        settings.path = self.path.unwrap_or(settings.path);
+        self.configure(&mut settings);
         if settings.apps.is_empty() {
             console.error(
                 "no Reverb application is configured; set `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`",
@@ -54,6 +91,11 @@ impl Start {
             return Ok(1);
         }
 
+        if settings.socket.is_some() && settings.tls.is_some() {
+            console.error(TLS_ON_SOCKET);
+            return Ok(1);
+        }
+
         let tls = settings
             .tls
             .as_ref()
@@ -62,26 +104,38 @@ impl Start {
         #[cfg(unix)]
         raise_open_file_limit();
         let mut stop = trap_stop(console)?;
-        let address = (settings.host.as_str(), settings.port);
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .with_context(|| format!("failed to listen on `{}:{}`", settings.host, settings.port))?;
-        let local = listener.local_addr()?;
+        let path = match settings.path.trim_matches('/') {
+            "" => String::new(),
+            path => format!("/{path}"),
+        };
+        let (listener, location): (Listening, String) = match &settings.socket {
+            Some(socket) => {
+                let listener = bind_socket(socket, &settings)
+                    .with_context(|| format!("failed to listen on `{}`", socket.display()))?;
+                let location = match path.as_str() {
+                    "" => format!("unix:{}", socket.display()),
+                    path => format!("unix:{}` under `{path}", socket.display()),
+                };
+                (listener, location)
+            }
+            None => {
+                let address = (settings.host.as_str(), settings.port);
+                let listener = tokio::net::TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("failed to listen on `{}:{}`", settings.host, settings.port))?;
+                let scheme = if tls.is_some() { "wss" } else { "ws" };
+                let location = format!("{scheme}://{}{path}", listener.local_addr()?);
+                (listener.into(), location)
+            }
+        };
         let (log, mut activities) = if self.debug {
             let (log, activities) = Log::new();
             (log, Some(activities))
         } else {
             (Log::default(), None)
         };
-        let path = match settings.path.trim_matches('/') {
-            "" => String::new(),
-            path => format!("/{path}"),
-        };
 
-        let scheme = if tls.is_some() { "wss" } else { "ws" };
-        console.info(format!(
-            "Reverb running at `{scheme}://{local}{path}`. Press Ctrl+C to stop."
-        ));
+        console.info(format!("Reverb running at `{location}`. Press Ctrl+C to stop."));
 
         let server = serve(listener, &settings, tls, log, async move {
             let _ = stop.wait_for(|stopped| *stopped).await;
@@ -126,6 +180,63 @@ fn raise_open_file_limit() {
         if limit.rlim_cur < most {
             limit.rlim_cur = most;
             libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn configured(arguments: &[&str], socket: Option<&str>) -> Reverb {
+        use clap::Parser as _;
+
+        let start = Start::try_parse_from(std::iter::once("reverb:start").chain(arguments.iter().copied())).unwrap();
+        let mut settings = Reverb {
+            socket: socket.map(PathBuf::from),
+            ..Reverb::default()
+        };
+        start.configure(&mut settings);
+
+        settings
+    }
+
+    #[test]
+    fn reverb_listens_on_the_socket_unless_a_host_or_port_is_given() {
+        let socket = |settings: Reverb| settings.socket.map(|path| path.display().to_string());
+
+        assert_eq!(
+            socket(configured(&[], Some("/run/reverb.sock"))).as_deref(),
+            Some("/run/reverb.sock")
+        );
+        assert_eq!(socket(configured(&[], None)), None);
+        assert_eq!(
+            socket(configured(&["--socket", "/tmp/cli.sock"], Some("/run/reverb.sock"))).as_deref(),
+            Some("/tmp/cli.sock")
+        );
+        assert_eq!(
+            socket(configured(&["--host", "127.0.0.1"], Some("/run/reverb.sock"))),
+            None
+        );
+        assert_eq!(socket(configured(&["--port", "9000"], Some("/run/reverb.sock"))), None);
+    }
+
+    #[test]
+    fn reverb_refuses_a_socket_with_a_host_or_port() {
+        use clap::Parser as _;
+
+        for arguments in [["--host", "0.0.0.0"], ["--port", "9000"]] {
+            let error = Start::try_parse_from(
+                ["reverb:start", "--socket", "/tmp/reverb.sock"]
+                    .into_iter()
+                    .chain(arguments),
+            )
+            .err()
+            .unwrap();
+
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
 }
