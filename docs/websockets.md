@@ -7,6 +7,7 @@
     - [Application credentials](#application-credentials)
     - [Server address](#server-address)
     - [TLS](#tls)
+    - [Unix sockets](#unix-sockets)
     - [Allowed origins](#allowed-origins)
     - [Connection timeouts and limits](#connection-timeouts-and-limits)
     - [Client events](#client-events)
@@ -120,6 +121,22 @@ With `REVERB_SCHEME=https`, Echo connects over `wss://` and your application pub
 
 Relative paths resolve against your application's base path, and the certificate file may hold intermediate certificates after the server's certificate. You need `REVERB_SERVER_TLS_KEY` only when the private key is in a separate file. When `REVERB_SERVER_TLS_KEY` is unset, `reverb:start` reads the key from the certificate file. If the certificate file holds no key, `reverb:start` exits with an error that tells you to set `REVERB_SERVER_TLS_KEY`.
 
+<a name="unix-sockets"></a>
+### Unix sockets
+
+When a local web server, such as nginx or a development proxy, forwards WebSocket connections to Reverb, Reverb may listen on a Unix domain socket instead of a port, so it doesn't claim a port on your machine. Set `REVERB_SERVER_SOCKET` to the socket's path:
+
+```ini
+REVERB_SERVER_SOCKET=/tmp/example-app-reverb.sock
+REVERB_SERVER_SOCKET_MODE=660
+```
+
+`REVERB_SERVER_SOCKET_MODE` is optional. It sets the socket's permissions in octal, so a web server running as another user can connect. When it's unset, the permissions follow your process's umask.
+
+Your application publishes broadcasts through the same socket, since `REVERB_SOCKET` defaults to `REVERB_SERVER_SOCKET`. Set `REVERB_SOCKET` only when your application reaches Reverb's socket at a different path. Browsers still connect through your web server, so `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` still describe the address Echo connects to, and your application uses them for the `Host` header of the broadcasts it publishes.
+
+When Reverb starts, it replaces a socket left behind by a server that stopped without removing it. It refuses to start if another server is still listening on the socket, or if a file that isn't a socket is at the path, and it removes its socket when it stops. A socket can't be served over TLS, so leave `REVERB_SERVER_TLS_CERT` unset and let the web server in front of Reverb handle HTTPS. Unix sockets are available on Linux and macOS, but not on Windows.
+
 <a name="allowed-origins"></a>
 ### Allowed origins
 
@@ -221,6 +238,12 @@ If you need a different host or port for a single run without changing `.env`, p
 
 ```shell
 laravel reverb:start --host=127.0.0.1 --port=9000
+```
+
+To listen on a [Unix socket](#unix-sockets) for a single run, pass `--socket`. A `--host` or `--port` listens on a port instead, even when `REVERB_SERVER_SOCKET` is set:
+
+```shell
+laravel reverb:start --socket=/tmp/example-app-reverb.sock
 ```
 
 If your setup serves Reverb under a path prefix, pass `--path` to override `REVERB_SERVER_PATH` for that run:
