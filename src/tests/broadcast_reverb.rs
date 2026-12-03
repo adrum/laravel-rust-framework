@@ -96,3 +96,39 @@ async fn failures_name_reverb_and_its_reason_and_only_refusals_skip_retries() {
         })
         .await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn publishes_through_a_unix_socket() {
+    use axum::http::{HeaderMap, Uri};
+
+    let path = std::path::PathBuf::from(format!("/tmp/laravel-{}.sock", crate::str::uuid7()));
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let router = axum::Router::new().route(
+        "/apps/{app}/events",
+        axum::routing::post(move |uri: Uri, headers: HeaderMap| async move {
+            let host = headers["host"].to_str().unwrap().to_owned();
+            sent.send((uri.path().to_owned(), host)).unwrap();
+            "{}"
+        }),
+    );
+    tokio::spawn(axum::serve(listener, router).into_future());
+
+    crate::Application::configure()
+        .replace_env(crate::config::Env::default())
+        .create()
+        .scope(async || {
+            let settings = Reverb::new("app", "key", "secret").socket(path.clone());
+            let message = crate::broadcast::Message::new("Updated".into(), vec!["orders".into()], json!({})).unwrap();
+
+            publish(&settings, &message).await.unwrap();
+        })
+        .await;
+
+    assert_eq!(
+        received.recv().await,
+        Some(("/apps/app/events".to_owned(), "localhost:8080".to_owned()))
+    );
+    let _ = std::fs::remove_file(&path);
+}
