@@ -25,6 +25,17 @@ pub struct Reverb {
     /// The port to listen on, read from `REVERB_SERVER_PORT`.
     #[env("REVERB_SERVER_PORT", default = 8080)]
     pub port: u16,
+    /// A Unix domain socket to listen on instead of `host` and `port`, read from
+    /// `REVERB_SERVER_SOCKET`, such as `/run/example-app/reverb.sock`. A web server on the same
+    /// machine, such as nginx, forwards WebSocket connections to it. Unix-like systems only, and
+    /// not together with `tls`.
+    #[env("REVERB_SERVER_SOCKET")]
+    pub socket: Option<PathBuf>,
+    /// The permissions of the Unix domain socket, in octal, read from
+    /// `REVERB_SERVER_SOCKET_MODE`, such as `660` to let the socket's group connect. Unset, the
+    /// socket's permissions follow the process's umask.
+    #[env("REVERB_SERVER_SOCKET_MODE")]
+    pub socket_mode: Option<SocketMode>,
     /// A path that prefixes every route, such as `/reverb`, read from `REVERB_SERVER_PATH`. The
     /// default is no prefix.
     #[env("REVERB_SERVER_PATH")]
@@ -41,6 +52,31 @@ pub struct Reverb {
     /// application when `REVERB_APP_ID` is set, and none otherwise.
     #[env(with = apps_from_env)]
     pub apps: Vec<App>,
+}
+
+/// Permission bits for a Unix domain socket, written in octal, such as `660` or `0o660`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketMode(u32);
+
+impl SocketMode {
+    /// The permission bits, such as `0o660`.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+impl FromStr for SocketMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let digits = text.trim().trim_start_matches("0o");
+        u32::from_str_radix(digits, 8)
+            .ok()
+            .filter(|bits| *bits <= 0o777)
+            .map(Self)
+            .ok_or_else(|| "expected octal permissions such as `660`".to_owned())
+    }
 }
 
 fn tls_from_env(env: &Env) -> Option<Tls> {
@@ -284,6 +320,33 @@ mod tests {
                 terminate: false
             })
         );
+    }
+
+    #[test]
+    fn reads_the_socket_and_its_mode_from_the_environment() {
+        let unset = Env::default();
+        assert_eq!(Reverb::from_env(&unset).socket, None);
+        assert_eq!(Reverb::from_env(&unset).socket_mode, None);
+
+        let env = Env::from_iter([
+            ("REVERB_SERVER_SOCKET", "/run/app/reverb.sock"),
+            ("REVERB_SERVER_SOCKET_MODE", "0660"),
+        ]);
+        let reverb = Reverb::from_env(&env);
+
+        assert!(env.validate().is_ok());
+        assert_eq!(reverb.socket, Some(PathBuf::from("/run/app/reverb.sock")));
+        assert_eq!(reverb.socket_mode.map(SocketMode::bits), Some(0o660));
+    }
+
+    #[test]
+    fn invalid_socket_modes_are_reported() {
+        for mode in ["rw-rw----", "1777", "680"] {
+            let env = Env::from_iter([("REVERB_SERVER_SOCKET_MODE", mode)]);
+
+            assert_eq!(Reverb::from_env(&env).socket_mode, None, "{mode}");
+            assert!(env.validate().is_err(), "{mode}");
+        }
     }
 
     #[test]
