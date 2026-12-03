@@ -128,12 +128,12 @@ impl Server {
     }
 }
 
-struct Browser {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+struct Browser<S = MaybeTlsStream<TcpStream>> {
+    socket: WebSocketStream<S>,
     id: String,
 }
 
-impl Browser {
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Browser<S> {
     /// The next message, with its `data` decoded when it's a JSON string, as `pusher-js` reads it.
     async fn receive(&mut self) -> Value {
         let message = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
@@ -556,4 +556,103 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
             .await
             .is_err()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serves_browsers_and_the_api_on_a_unix_socket_and_removes_it_when_it_stops() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixStream;
+
+    let path = std::path::PathBuf::from(format!("/tmp/reverb-{}.sock", crate::str::uuid7()));
+    let settings = Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        ..Reverb::default()
+    };
+    let socket = super::socket::UnixSocket::bind(&path, None).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        super::serve(socket, &settings, None, Log::default(), async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+
+    let stream = UnixStream::connect(&path).await.unwrap();
+    let (socket, _) = tokio_tungstenite::client_async("ws://localhost/app/key?protocol=7", stream)
+        .await
+        .unwrap();
+    let mut browser = Browser {
+        socket,
+        id: String::new(),
+    };
+    let established = browser.receive().await;
+    assert_eq!(established["event"], "pusher:connection_established");
+    browser.id = established["data"]["socket_id"].as_str().unwrap().to_owned();
+    let succeeded = browser.subscribe("orders", None).await;
+    assert_eq!(succeeded["event"], "pusher_internal:subscription_succeeded");
+
+    let body = json!({ "name": "OrderShipped", "channel": "orders", "data": "{}" }).to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let query = signed_query(
+        SECRET,
+        "POST",
+        "/apps/app/events",
+        body.as_bytes(),
+        now.try_into().unwrap(),
+    );
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(&query)
+        .finish();
+    let mut api = UnixStream::connect(&path).await.unwrap();
+    api.write_all(
+        format!(
+            "POST /apps/app/events?{query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = String::new();
+    api.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(browser.receive().await["event"], "OrderShipped");
+
+    stop.send(()).unwrap();
+    drop(browser);
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("shutdown is bounded")
+        .unwrap()
+        .unwrap();
+    assert!(!path.exists(), "the server removes its socket");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_unix_socket_refuses_tls() {
+    let tls = crate::config::reverb::Tls {
+        certificate: "src/reverb/testdata/localhost.pem".into(),
+        key: Some("src/reverb/testdata/localhost-key.pem".into()),
+    };
+    let tls = super::tls::config(&tls, std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let path = std::path::PathBuf::from(format!("/tmp/reverb-{}.sock", crate::str::uuid7()));
+    let socket = super::socket::UnixSocket::bind(&path, None).unwrap();
+
+    let error = super::serve(
+        socket,
+        &Reverb::default(),
+        Some(tls),
+        Log::default(),
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!path.exists());
 }
