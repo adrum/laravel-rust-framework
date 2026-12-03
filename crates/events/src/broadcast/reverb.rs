@@ -9,6 +9,36 @@ use crate::http::client::{self, Client};
 
 static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
 
+/// The client for the connection: one shared client over TCP, or one per socket, since a client's
+/// connections all go to the socket it was built for.
+fn client(settings: &Reverb) -> Client {
+    match &settings.socket {
+        None => CLIENT.clone(),
+        #[cfg(unix)]
+        Some(socket) => socket_client(socket),
+        #[cfg(not(unix))]
+        Some(_) => CLIENT.clone(),
+    }
+}
+
+#[cfg(unix)]
+fn socket_client(socket: &std::path::Path) -> Client {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static CLIENTS: LazyLock<Mutex<HashMap<PathBuf, Client>>> = LazyLock::new(Mutex::default);
+
+    let mut clients = CLIENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    clients
+        .entry(socket.to_owned())
+        .or_insert_with(|| {
+            let socket = socket.to_owned();
+            Client::for_provider().configure_transport(move |transport| transport.unix_socket(socket.clone()))
+        })
+        .clone()
+}
+
 /// The body of a Reverb `POST /apps/{app_id}/events` request.
 #[derive(Serialize)]
 pub struct Event<'a> {
@@ -29,6 +59,7 @@ pub async fn publish(settings: &Reverb, message: &super::Message) -> crate::Resu
     let path = format!("/apps/{}/events", settings.app_id);
     let endpoint = format!("{}{path}", settings.endpoint.trim_end_matches('/'));
 
+    let client = client(settings);
     for channels in message.channels.chunks(100) {
         let body = serde_json::to_vec(&Event {
             name: &message.name,
@@ -37,7 +68,7 @@ pub async fn publish(settings: &Reverb, message: &super::Message) -> crate::Resu
             socket_id: message.socket.as_deref(),
         })?;
         let query = signed_query(settings, &path, &body, crate::now().timestamp().as_second());
-        let response = CLIENT
+        let response = client
             .post(&endpoint)
             .query(query)
             .body(body, "application/json")

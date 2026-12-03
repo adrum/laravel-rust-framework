@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::Env;
@@ -107,6 +108,9 @@ impl From<Reverb> for ConnectionConfig {
 /// - Its endpoint is an HTTP or HTTPS origin.
 /// - Its timeout is nonzero.
 ///
+/// When [`socket`](Self::socket) is set, events go to the server through that Unix domain socket,
+/// and the endpoint only supplies the requests' `Host` header and scheme.
+///
 /// The `Debug` output never includes the credentials or the endpoint.
 #[derive(Clone)]
 pub struct Reverb {
@@ -118,6 +122,9 @@ pub struct Reverb {
     pub secret: String,
     /// The server's HTTP or HTTPS origin, without a path, query, fragment, or credentials.
     pub endpoint: String,
+    /// A Unix domain socket to reach the server through instead of the endpoint's host and port,
+    /// for a Reverb server on the same machine. Unix-like systems only.
+    pub socket: Option<PathBuf>,
     /// How long each request to the server may take. The default is ten seconds, and the timeout
     /// must be nonzero.
     pub timeout: ExactDuration,
@@ -136,6 +143,7 @@ impl fmt::Debug for Reverb {
             .field("key", &"[redacted]")
             .field("secret", &"[redacted]")
             .field("endpoint", &"[redacted]")
+            .field("socket", &self.socket)
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -150,6 +158,7 @@ impl Reverb {
             key: key.into(),
             secret: secret.into(),
             endpoint: "http://localhost:8080".into(),
+            socket: None,
             timeout: Duration::from_secs(10).into(),
         }
     }
@@ -158,6 +167,9 @@ impl Reverb {
     /// `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME`. The host defaults to `localhost`, the
     /// port to `8080`, and the scheme to `http`. You may write an IPv6 host without brackets,
     /// such as `REVERB_HOST=::1`.
+    ///
+    /// The socket is read from `REVERB_SOCKET`, or else from `REVERB_SERVER_SOCKET`, the socket a
+    /// Reverb server on the same machine listens on.
     pub fn from_env(env: &Env) -> Self {
         let host = env.get::<String>("REVERB_HOST").unwrap_or_else(|| "localhost".into());
         let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -174,6 +186,19 @@ impl Reverb {
             env.get::<String>("REVERB_APP_SECRET").unwrap_or_default(),
         )
         .endpoint(format!("{scheme}://{host}:{port}"))
+        .socket(
+            env.get::<PathBuf>("REVERB_SOCKET")
+                .or_else(|| env.get("REVERB_SERVER_SOCKET")),
+        )
+    }
+
+    /// Sets the Unix domain socket that events are published through, or `None` to publish to the
+    /// endpoint's host and port.
+    #[must_use]
+    pub fn socket(mut self, socket: impl Into<Option<PathBuf>>) -> Self {
+        self.socket = socket.into();
+
+        self
     }
 
     /// Sets the HTTP or HTTPS origin that events are published to.
@@ -214,6 +239,33 @@ mod tests {
         assert_eq!(settings.key, "key");
         assert_eq!(settings.secret, "secret");
         assert_eq!(settings.endpoint, "https://[::1]:8443");
+    }
+
+    #[test]
+    fn reads_the_socket_and_falls_back_to_the_servers() {
+        let socket = |vars: &[(&'static str, &'static str)]| {
+            Reverb::from_env(&Env::from_iter(vars.iter().copied()))
+                .socket
+                .map(|path| path.display().to_string())
+        };
+
+        assert_eq!(socket(&[]), None);
+        assert_eq!(
+            socket(&[("REVERB_SOCKET", "/run/a.sock")]).as_deref(),
+            Some("/run/a.sock")
+        );
+        assert_eq!(
+            socket(&[("REVERB_SERVER_SOCKET", "/run/b.sock")]).as_deref(),
+            Some("/run/b.sock")
+        );
+        assert_eq!(
+            socket(&[
+                ("REVERB_SOCKET", "/run/a.sock"),
+                ("REVERB_SERVER_SOCKET", "/run/b.sock")
+            ])
+            .as_deref(),
+            Some("/run/a.sock")
+        );
     }
 
     #[test]
